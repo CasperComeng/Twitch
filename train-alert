@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Train Display Alert</title>
+  <!--
+    Drop this file on disk and add it as a Browser Source in OBS.
+    Width 1920, Height 240 (or 1080x240 if you want it as a banner). Background is transparent.
+
+    Ways to trigger/update at runtime (no page reload needed):
+      1) URL params when you create the Browser Source:
+         train-alert.html?line=Frankston&platform=2&headline=NEXT%20SERVICE&dest=Flinders%20St&eta=180&msg=Please%20stand%20clear%20of%20the%20doors&scheme=metro
+
+      2) postMessage from another source (e.g., MixItUp Custom HTML, Streamer.Bot CEF, or a local hotkey page):
+         window.postMessage({ type: 'trainAlert', payload: { line:'Werribee', platform:'4', headline:'ARRIVING', dest:'Southern Cross', eta:75, msg:'Welcome {UserName}! Enjoy the ride.', scheme:'metro' } }, '*')
+
+      3) Programmatic API from OBS Browser Source (via “Interact”) or injected scripts:
+         window.showAlert({ line:'Pakenham', platform:'1', headline:'DEPARTS', dest:'City Loop', eta:210, msg:'Mind the gap', scheme:'vline' })
+
+    Notes:
+      - ETA is in seconds; it will live-countdown.
+      - "scheme" can be: metro, vline, night, custom. Customize colors in the CSS variables below.
+      - The alert auto-hides after `autoHideMs` (default 15s) unless eta > 0, in which case it stays until 0.
+  -->
+
+  <style>
+    :root {
+      /* Metro (Melbourne) inspired */
+      --bg: rgba(8, 12, 26, 0.0);            /* overall background (transparent) */
+      --panel: rgba(8, 12, 26, 0.92);        /* panel card */
+      --accent: #00a0e3;                     /* metro blue */
+      --accent-2: #ffd100;                   /* amber highlights */
+      --text: #eaf2ff;                       /* primary text */
+      --muted: #9fb3cd;                      /* secondary text */
+      --led-on: #e6f7ff;                     /* LED pixel on */
+      --led-off: #2a3446;                    /* LED pixel off */
+      --warning: #ff5a4f;
+    }
+
+    /* Color schemes */
+    .scheme-vline { --accent:#7f3f98; --accent-2:#00b388; }
+    .scheme-night { --panel:rgba(0,0,0,0.88); --accent:#4fc3f7; --accent-2:#ffcc80; --text:#f5f5f5; --muted:#cfcfcf; }
+    .scheme-custom { /* override variables inline if you like */ }
+
+    /* Optional local fonts (drop your TTF/OTF in the same folder and uncomment) */
+    /*
+    @font-face { font-family:'MetroSans'; src:url('./MetroSans-Bold.ttf') format('truetype'); font-weight:700; font-style:normal; font-display:swap; }
+    @font-face { font-family:'MetroSans'; src:url('./MetroSans-Regular.ttf') format('truetype'); font-weight:400; font-style:normal; font-display:swap; }
+    */
+
+    html, body { height: 100%; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: 'Segoe UI', Roboto, Ubuntu, system-ui, -apple-system, sans-serif;
+      overflow: hidden; display: grid; place-items: center;
+    }
+
+    .panel {
+      width: 96vw; max-width: 1840px; height: 200px;
+      background: var(--panel);
+      border: 2px solid var(--accent);
+      border-radius: 18px; box-shadow: 0 12px 40px rgba(0,0,0,0.45);
+      display: grid; grid-template-columns: 220px 1fr 220px; gap: 16px;
+      align-items: center; padding: 16px 18px; opacity: 0; transform: translateY(12px) scale(0.985);
+      animation: pop-in 500ms ease forwards;
+    }
+
+    @keyframes pop-in { to { opacity: 1; transform: translateY(0) scale(1);} }
+
+    .left, .center, .right { height: 100%; display: grid; }
+
+    .left {
+      grid-template-rows: 1fr 1fr; gap: 10px;
+    }
+    .pill {
+      display: grid; place-items: center; padding: 8px 10px; border-radius: 12px;
+      background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 75%, #ffffff 0%), var(--accent));
+      color: #07111a; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; font-size: 18px;
+      box-shadow: inset 0 0 0 2px rgba(255,255,255,0.18), 0 6px 16px rgba(0,0,0,0.35);
+      text-align: center;
+    }
+    .pill small { display:block; font-size:12px; opacity:0.75; letter-spacing:0.12em; }
+
+    .center {
+      grid-template-rows: 60px 1fr; gap: 6px; min-width: 0;
+    }
+    .headline {
+      display:flex; align-items:center; gap:10px; padding:0 6px; font-weight:800; font-size:32px; letter-spacing:0.06em;
+    }
+    .headline .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent-2); box-shadow: 0 0 12px var(--accent-2); animation: pulse 1.2s ease-in-out infinite; }
+    @keyframes pulse { 0%,100%{ transform: scale(0.9);} 50%{ transform: scale(1);} }
+
+    .dest {
+      background: #0b1424; border: 1px solid #13223c; border-radius: 12px; padding: 8px 10px; display:grid; grid-template-rows: 1fr 42px; gap:8px; min-width:0;
+    }
+    .dest-main { display:flex; align-items: center; gap: 12px; min-width:0; }
+    .dest-label { font-weight:700; opacity:0.8; letter-spacing:0.08em; }
+    .dest-name { font-weight:900; font-size: 40px; letter-spacing: 0.03em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .marquee {
+      position: relative; overflow: hidden; background: linear-gradient(180deg, #0d172b, #0b1424); border: 1px solid #1a2b4a; border-radius: 10px; display:flex; align-items:center;
+    }
+    .marquee .track { position:absolute; white-space: nowrap; will-change: transform; padding-inline: 100%; animation: scroll 15s linear infinite; }
+    @keyframes scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+
+    .right { grid-template-rows: 1fr 1fr; gap:10px; }
+    .eta {
+      display:grid; place-items:center; border-radius:12px; border:1px dashed #2b4069; background:#0c1527; padding:8px; text-align:center;
+    }
+    .eta .big { font-size:40px; font-weight:900; }
+    .eta .small { font-size:12px; opacity:0.8; letter-spacing:0.08em; }
+
+    .led {
+      font-family: Consolas, 'Courier New', monospace; font-weight:900; letter-spacing: 0.08em;
+      background:
+        radial-gradient(circle at 6px 6px, var(--led-on) 28%, transparent 30%) 0 0 / 12px 12px,
+        radial-gradient(circle at 6px 6px, var(--led-off) 28%, transparent 30%) 0 0 / 12px 12px;
+      -webkit-background-clip: text; background-clip: text; color: transparent;
+      text-shadow: 0 0 8px rgba(255,255,255,0.06);
+    }
+
+    .hidden { display:none !important; }
+  </style>
+</head>
+<body>
+  <div id="root" class="panel scheme-metro" role="status" aria-live="polite">
+    <div class="left">
+      <div class="pill" id="linePill"><small>Line</small><span id="lineText">Metro</span></div>
+      <div class="pill" id="platformPill"><small>Platform</small><span id="platformText">1</span></div>
+    </div>
+    <div class="center">
+      <div class="headline"><span class="dot" aria-hidden="true"></span><span id="headlineText">NEXT SERVICE</span></div>
+      <div class="dest">
+        <div class="dest-main">
+          <span class="dest-label">To</span>
+          <span class="dest-name led" id="destText">Flinders Street</span>
+        </div>
+        <div class="marquee" aria-label="Ticker message">
+          <div class="track" id="marqueeTrack">Please stand clear of the doors • Welcome aboard • Mind the gap • </div>
+        </div>
+      </div>
+    </div>
+    <div class="right">
+      <div class="eta">
+        <div class="small">ETA</div>
+        <div class="big" id="etaText">--:--</div>
+      </div>
+      <div class="eta" id="statusBox">
+        <div class="small">Status</div>
+        <div class="big" id="statusText">On time</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function(){
+      const root = document.getElementById('root');
+      const el = {
+        line: document.getElementById('lineText'),
+        platform: document.getElementById('platformText'),
+        headline: document.getElementById('headlineText'),
+        dest: document.getElementById('destText'),
+        marquee: document.getElementById('marqueeTrack'),
+        eta: document.getElementById('etaText'),
+        status: document.getElementById('statusText'),
+        statusBox: document.getElementById('statusBox'),
+      };
+
+      let timer = null;
+      let autoHideMs = 15000; // default auto-hide when no ETA countdown is running
+
+      function pad(n){ return n.toString().padStart(2,'0'); }
+      function fmtETA(s){
+        if (s == null || isNaN(s)) return '--:--';
+        const m = Math.floor(Math.max(0, s) / 60); const sec = Math.floor(Math.max(0, s) % 60);
+        return `${pad(m)}:${pad(sec)}`;
+      }
+
+      function setScheme(name){
+        root.classList.remove('scheme-metro','scheme-vline','scheme-night','scheme-custom');
+        const key = `scheme-${(name||'metro').toLowerCase()}`;
+        root.classList.add(key);
+      }
+
+      function setMarquee(text){
+        const msg = (text||'').trim();
+        const loop = (msg.length ? `${msg} • ` : '') + 'Please stand clear of the doors • Welcome aboard • Mind the gap • ';
+        el.marquee.textContent = loop + loop; // doubled for seamless scroll
+      }
+
+      function startCountdown(seconds){
+        if (timer) { clearInterval(timer); timer = null; }
+        if (seconds == null || isNaN(seconds)) { el.eta.textContent = '--:--';
+          // auto-hide after timeout
+          setTimeout(() => hide(false), autoHideMs);
+          return;
+        }
+        let remaining = Math.max(0, Math.floor(seconds));
+        el.eta.textContent = fmtETA(remaining);
+        timer = setInterval(() => {
+          remaining--; el.eta.textContent = fmtETA(remaining);
+          if (remaining <= 0) { clearInterval(timer); timer = null; flashArrived(); hide(true); }
+        }, 1000);
+      }
+
+      function flashArrived(){
+        el.status.textContent = 'Arrived';
+        el.statusBox.style.borderColor = 'var(--accent-2)';
+        el.statusBox.style.boxShadow = '0 0 20px rgba(255,209,0,0.35) inset';
+      }
+
+      function show(payload={}){
+        const { line, platform, headline, dest, msg, eta, status, scheme } = payload;
+        if (line) el.line.textContent = line;
+        if (platform) el.platform.textContent = platform;
+        if (headline) el.headline.textContent = headline.toUpperCase();
+        if (dest) el.dest.textContent = dest;
+        if (status) el.status.textContent = status;
+        if (scheme) setScheme(scheme);
+        setMarquee(msg || '');
+        root.style.animation = 'none'; void root.offsetWidth; root.style.animation = '';
+        root.classList.remove('hidden');
+        startCountdown(eta);
+      }
+
+      function hide(immediate=false){
+        if (immediate){ root.style.transition = 'opacity 250ms ease, transform 250ms ease'; }
+        root.style.opacity = '0'; root.style.transform = 'translateY(6px) scale(0.995)';
+        setTimeout(()=>{ root.classList.add('hidden'); root.style.opacity=''; root.style.transform=''; }, 280);
+      }
+
+      // Expose simple API
+      window.showAlert = show; window.hideAlert = hide;
+
+      // Listen for postMessage triggers
+      window.addEventListener('message', (ev) => {
+        const d = ev && ev.data;
+        if (!d) return;
+        if (d.type === 'trainAlert') show(d.payload || {});
+        if (d.type === 'trainHide') hide(!!d.immediate);
+      });
+
+      // URL param bootstrap
+      const params = new URLSearchParams(window.location.search);
+      if (params.has('scheme')) setScheme(params.get('scheme'));
+      if ([...params.keys()].length){
+        show({
+          line: params.get('line') || undefined,
+          platform: params.get('platform') || undefined,
+          headline: params.get('headline') || undefined,
+          dest: params.get('dest') || undefined,
+          msg: params.get('msg') || undefined,
+          eta: params.has('eta') ? Number(params.get('eta')) : undefined,
+          status: params.get('status') || undefined,
+        });
+      } else {
+        // nice default demo
+        show({ line:'Frankston', platform:'2', headline:'NEXT SERVICE', dest:'Flinders Street', eta:180, msg:'Welcome aboard! Trigger me via postMessage from MixItUp or Streamer.Bot.', scheme:'metro' });
+      }
+    })();
+  </script>
+</body>
+</html>
